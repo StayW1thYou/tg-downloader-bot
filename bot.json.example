@@ -1,0 +1,6 @@
+{
+  "token": "YOUR_BOT_TOKEN",
+  "download_dir": "downloads",
+  "yt_dlp_path": "./yt-dlp",
+  "mode": "preview"
+}
