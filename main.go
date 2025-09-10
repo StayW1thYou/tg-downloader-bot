@@ -1,18 +1,23 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 const MaxUploadBytes int64 = 50 * 1024 * 1024
@@ -121,54 +126,53 @@ func deleteMessage(chatID int64, messageID int) bool {
 	return true
 }
 
-func sendMultipart(method, fieldName string, chatID int64, replyTo int, filePath string) bool {
-	f, err := os.Open(filePath)
+func sendDocumentStream(chatID int64, replyTo int, filePath string) bool {
+	finfo, err := os.Stat(filePath)
 	if err != nil {
-		fmt.Println("open file error:", err)
+		fmt.Println("stat error:", err)
 		return false
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		fmt.Println("stat file error:", err)
-		return false
-	}
-	if info.Size() > MaxUploadBytes {
-		fmt.Println("file too large:", filePath, info.Size())
+	if finfo.Size() > MaxUploadBytes {
+		fmt.Println("file too large:", filePath, finfo.Size())
 		return false
 	}
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
-	contentType := mw.FormDataContentType()
+	req, err := http.NewRequest("POST", apiBase()+"/sendDocument", pr)
+	if err != nil {
+		fmt.Println("NewRequest error:", err)
+		_ = pr.Close()
+		return false
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
 	go func() {
 		defer pw.Close()
 		_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
 		if replyTo != 0 {
 			_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyTo))
 		}
-		part, err := mw.CreateFormFile(fieldName, filepath.Base(filePath))
+		part, err := mw.CreateFormFile("document", filepath.Base(filePath))
 		if err != nil {
 			pw.CloseWithError(err)
 			return
 		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			pw.CloseWithError(err)
+			return
+		}
+		defer f.Close()
 		if _, err := io.Copy(part, f); err != nil {
 			pw.CloseWithError(err)
 			return
 		}
-		mw.Close()
+		_ = mw.Close()
 	}()
-	req, err := http.NewRequest("POST", apiBase()+"/"+method, pr)
-	if err != nil {
-		fmt.Println("NewRequest error:", err)
-		pr.Close()
-		return false
-	}
-	req.Header.Set("Content-Type", contentType)
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Println("upload http error:", err)
-		pr.Close()
+		fmt.Println("sendDocument http error:", err)
+		_ = pr.Close()
 		return false
 	}
 	defer resp.Body.Close()
@@ -177,46 +181,433 @@ func sendMultipart(method, fieldName string, chatID int64, replyTo int, filePath
 		Description string `json:"description"`
 		ErrorCode   int    `json:"error_code"`
 	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Println("upload read body error:", err)
-		return false
-	}
+	body, _ := io.ReadAll(resp.Body)
 	if err := json.Unmarshal(body, &r); err != nil {
-		fmt.Println("upload unmarshal error:", err, string(body))
+		fmt.Println("sendDocument unmarshal error:", err, string(body))
 		return false
 	}
 	if !r.Ok {
-		fmt.Println("upload api error:", r.ErrorCode, r.Description, string(body))
+		fmt.Println("sendDocument api error:", r.ErrorCode, r.Description, string(body))
 		return false
 	}
 	return true
 }
 
-func trySendPreview(chatID int64, replyTo int, filePath string) bool {
-	ext := strings.ToLower(filepath.Ext(filePath))
-	switch ext {
-	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp":
-		return sendMultipart("sendPhoto", "photo", chatID, replyTo, filePath)
-	case ".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".ogg":
-		return sendMultipart("sendVideo", "video", chatID, replyTo, filePath)
-	default:
+func sendMediaGroupChunk(chatID int64, replyTo int, files []string) bool {
+	if len(files) == 0 {
+		return true
+	}
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	req, err := http.NewRequest("POST", apiBase()+"/sendMediaGroup", pr)
+	if err != nil {
+		_ = pr.Close()
 		return false
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	go func() {
+		defer pw.Close()
+		_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
+		if replyTo != 0 {
+			_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyTo))
+		}
+		media := make([]map[string]string, 0, len(files))
+		for i, fp := range files {
+			field := fmt.Sprintf("file%d", i)
+			ext := strings.ToLower(filepath.Ext(fp))
+			mediaType := "photo"
+			if ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" {
+				mediaType = "video"
+			}
+			media = append(media, map[string]string{
+				"type":  mediaType,
+				"media": "attach://" + field,
+			})
+		}
+		mediaJSON, _ := json.Marshal(media)
+		_ = mw.WriteField("media", string(mediaJSON))
+		for i, fp := range files {
+			field := fmt.Sprintf("file%d", i)
+			part, err := mw.CreateFormFile(field, filepath.Base(fp))
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			f, err := os.Open(fp)
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			if _, err := io.Copy(part, f); err != nil {
+				_ = f.Close()
+				pw.CloseWithError(err)
+				return
+			}
+			_ = f.Close()
+		}
+		_ = mw.Close()
+	}()
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Println("sendMediaGroup http error:", err)
+		_ = pr.Close()
+		return false
+	}
+	defer resp.Body.Close()
+	var r struct {
+		Ok          bool   `json:"ok"`
+		Description string `json:"description"`
+		ErrorCode   int    `json:"error_code"`
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(body, &r); err != nil {
+		fmt.Println("sendMediaGroup unmarshal error:", err, string(body))
+		return false
+	}
+	if !r.Ok {
+		fmt.Println("sendMediaGroup api error:", r.ErrorCode, r.Description, string(body))
+		return false
+	}
+	return true
+}
+
+func sendMediaGroup(chatID int64, replyTo int, files []string) bool {
+	if len(files) == 0 {
+		return true
+	}
+	max := 10
+	for i := 0; i < len(files); i += max {
+		end := i + max
+		if end > len(files) {
+			end = len(files)
+		}
+		chunk := files[i:end]
+		ok := sendMediaGroupChunk(chatID, replyTo, chunk)
+		if !ok {
+			return false
+		}
+		replyTo = 0
+	}
+	return true
+}
+
+func createZip(dest string, files []string) (string, error) {
+	zf, err := os.Create(dest)
+	if err != nil {
+		return "", err
+	}
+	defer zf.Close()
+	zw := zip.NewWriter(zf)
+	for _, fp := range files {
+		info, err := os.Stat(fp)
+		if err != nil {
+			_ = zw.Close()
+			return "", err
+		}
+		fh, err := zip.FileInfoHeader(info)
+		if err != nil {
+			_ = zw.Close()
+			return "", err
+		}
+		fh.Name = filepath.Base(fp)
+		fh.Method = zip.Deflate
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			_ = zw.Close()
+			return "", err
+		}
+		f, err := os.Open(fp)
+		if err != nil {
+			_ = zw.Close()
+			return "", err
+		}
+		if _, err := io.Copy(w, f); err != nil {
+			_ = f.Close()
+			_ = zw.Close()
+			return "", err
+		}
+		_ = f.Close()
+	}
+	if err := zw.Close(); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func extractDownloadLinksFromHTML(htmlStr string) ([]string, error) {
+	doc, err := html.Parse(strings.NewReader(htmlStr))
+	if err != nil {
+		return nil, err
+	}
+	var links []string
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "a" {
+			var href, class string
+			for _, a := range n.Attr {
+				if a.Key == "href" {
+					href = a.Val
+				}
+				if a.Key == "class" {
+					class = a.Val
+				}
+			}
+			if href != "" && strings.Contains(class, "download-btn") {
+				if strings.HasPrefix(href, "//") {
+					href = "https:" + href
+				} else if strings.HasPrefix(href, "/") {
+					href = "https://threadsv.com" + href
+				}
+				links = append(links, href)
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return links, nil
+}
+
+func threadsDownloader(targetURL string) ([]string, error) {
+	payload := map[string]interface{}{
+		"token": "29ae809a4f98ebee39d8d683f851fc86",
+		"url":   targetURL,
+		"lang":  "en",
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest("POST", "https://threadsv.com/get-thr", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", "https://threadsv.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Cookie", "PHPSESSID=l7cec5kqiqlt2mce3q03in0jo9")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("threads service status %s", resp.Status)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		HTML string `json:"html"`
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		return nil, err
+	}
+	if res.HTML == "" {
+		return nil, fmt.Errorf("no html in response")
+	}
+	return extractDownloadLinksFromHTML(res.HTML)
+}
+
+func getFilenameFromResp(resp *http.Response, rawurl string) string {
+	cd := resp.Header.Get("Content-Disposition")
+	if cd != "" {
+		if idx := strings.Index(cd, "filename="); idx != -1 {
+			fn := cd[idx+len("filename="):]
+			fn = strings.Trim(fn, "\"'")
+			if fn != "" {
+				return fn
+			}
+		}
+	}
+	u, err := url.Parse(rawurl)
+	if err == nil {
+		base := filepath.Base(u.Path)
+		if base != "" && base != "/" && base != "." {
+			return base
+		}
+	}
+	return ""
+}
+
+func downloadFileToTemp(downloadURL, dir string) (string, error) {
+	req, err := http.NewRequest("GET", downloadURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("download status %s", resp.Status)
+	}
+	buf := make([]byte, 512)
+	n, _ := io.ReadFull(resp.Body, buf)
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = http.DetectContentType(buf[:n])
+	}
+	exts, _ := mime.ExtensionsByType(ct)
+	ext := ".bin"
+	if len(exts) > 0 {
+		ext = exts[0]
+	} else {
+		if strings.HasPrefix(ct, "image/") {
+			ext = ".jpg"
+		} else if strings.HasPrefix(ct, "video/") {
+			ext = ".mp4"
+		}
+	}
+	name := getFilenameFromResp(resp, downloadURL)
+	if name == "" {
+		name = fmt.Sprintf("file_%d%s", time.Now().UnixNano(), ext)
+	} else {
+		if filepath.Ext(name) == "" {
+			name = name + ext
+		}
+	}
+	dest := filepath.Join(dir, name)
+	out, err := os.Create(dest)
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+	if n > 0 {
+		if _, err := out.Write(buf[:n]); err != nil {
+			return "", err
+		}
+	}
+	_, err = io.Copy(out, resp.Body)
+	if err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func collectFilesFromDir(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		files = append(files, filepath.Join(dir, e.Name()))
+	}
+	return files, nil
+}
+
+func classifyFiles(files []string) (media []string, docs []string) {
+	for _, f := range files {
+		ext := strings.ToLower(filepath.Ext(f))
+		if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".gif" {
+			media = append(media, f)
+		} else if ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi" {
+			media = append(media, f)
+		} else {
+			docs = append(docs, f)
+		}
+	}
+	return
+}
+
+func handleThreads(chatID int64, origMsgID int, text string, procMsgID int) {
+	tmpDir, err := os.MkdirTemp(Cfg.DownloadDir, "threads-")
+	if err != nil {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+		_, _ = sendMessage(chatID, "Internal error.", origMsgID)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	links, err := threadsDownloader(text)
+	if err != nil || len(links) == 0 {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		return
+	}
+	var downloaded []string
+	for _, l := range links {
+		if l == "https://threadsv.com/" {
+			continue
+		}
+		fp, err := downloadFileToTemp(l, tmpDir)
+		if err != nil {
+			fmt.Println("downloadFileToTemp error:", err)
+			continue
+		}
+		downloaded = append(downloaded, fp)
+	}
+
+	if len(downloaded) == 0 {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+		_, _ = sendMessage(chatID, "No downloadable files found.", origMsgID)
+		return
+	}
+	media, docs := classifyFiles(downloaded)
+	if len(media) > 0 {
+		_ = sendMediaGroup(chatID, origMsgID, media)
+	}
+	if len(docs) > 0 {
+		zipPath := filepath.Join(tmpDir, "docs.zip")
+		zp, err := createZip(zipPath, docs)
+		if err != nil {
+			for _, d := range docs {
+				for i := 0; i < 3; i++ {
+					if sendDocumentStream(chatID, origMsgID, d) {
+						break
+					}
+					time.Sleep(2 * time.Second)
+				}
+			}
+		} else {
+			info, err := os.Stat(zp)
+			if err == nil && info.Size() <= MaxUploadBytes {
+				for i := 0; i < 3; i++ {
+					if sendDocumentStream(chatID, origMsgID, zp) {
+						break
+					}
+					time.Sleep(2 * time.Second)
+				}
+			} else {
+				for _, d := range docs {
+					for i := 0; i < 3; i++ {
+						if sendDocumentStream(chatID, origMsgID, d) {
+							break
+						}
+						time.Sleep(2 * time.Second)
+					}
+				}
+			}
+		}
+	}
+	if procMsgID != 0 {
+		_ = deleteMessage(chatID, procMsgID)
 	}
 }
 
-func handleText(chatID int64, origMessageID int, text string) {
-	if !strings.HasPrefix(text, "http") {
-		return
-	}
-	okProc, procMsgID := sendMessage(chatID, "Processing...", origMessageID)
-	_ = okProc
+func handleYtDlp(chatID int64, origMsgID int, text string, procMsgID int) {
 	tmpDir, err := os.MkdirTemp(Cfg.DownloadDir, "job-")
 	if err != nil {
 		if procMsgID != 0 {
-			deleteMessage(chatID, procMsgID)
+			_ = deleteMessage(chatID, procMsgID)
 		}
-		sendMessage(chatID, "Internal error.", origMessageID)
+		_, _ = sendMessage(chatID, "Internal error.", origMsgID)
 		return
 	}
 	defer os.RemoveAll(tmpDir)
@@ -225,60 +616,88 @@ func handleText(chatID int64, origMessageID int, text string) {
 	cmd.Env = os.Environ()
 	if err := cmd.Run(); err != nil {
 		if procMsgID != 0 {
-			deleteMessage(chatID, procMsgID)
+			_ = deleteMessage(chatID, procMsgID)
 		}
-		sendMessage(chatID, "Download failed.", origMessageID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
 		return
 	}
-	entries, _ := os.ReadDir(tmpDir)
-	if len(entries) == 0 {
+	files, err := collectFilesFromDir(tmpDir)
+	if err != nil || len(files) == 0 {
 		if procMsgID != 0 {
-			deleteMessage(chatID, procMsgID)
+			_ = deleteMessage(chatID, procMsgID)
 		}
-		sendMessage(chatID, "Download failed.", origMessageID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
 		return
 	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		fp := filepath.Join(tmpDir, e.Name())
-		mode := Cfg.Mode
-		sendPreview := mode == "preview" || mode == "both"
-		sendFile := mode == "file" || mode == "both"
-		if sendPreview {
-			trySendPreview(chatID, origMessageID, fp)
-			if mode == "preview" {
-				info, err := os.Stat(fp)
-				if err != nil || info.Size() > MaxUploadBytes {
-					os.Remove(fp)
-					continue
+	media, docs := classifyFiles(files)
+	if len(media) > 0 {
+		_ = sendMediaGroup(chatID, origMsgID, media)
+	}
+	if len(docs) > 0 {
+		zipPath := filepath.Join(tmpDir, "docs.zip")
+		zp, err := createZip(zipPath, docs)
+		if err != nil {
+			for _, d := range docs {
+				for i := 0; i < 3; i++ {
+					if sendDocumentStream(chatID, origMsgID, d) {
+						break
+					}
+					time.Sleep(2 * time.Second)
+				}
+			}
+		} else {
+			info, err := os.Stat(zp)
+			if err == nil && info.Size() <= MaxUploadBytes {
+				for i := 0; i < 3; i++ {
+					if sendDocumentStream(chatID, origMsgID, zp) {
+						break
+					}
+					time.Sleep(2 * time.Second)
+				}
+			} else {
+				for _, d := range docs {
+					for i := 0; i < 3; i++ {
+						if sendDocumentStream(chatID, origMsgID, d) {
+							break
+						}
+						time.Sleep(2 * time.Second)
+					}
 				}
 			}
 		}
-		if sendFile {
-			sent := false
-			for i := 0; i < 3; i++ {
-				if sendMultipart("sendDocument", "document", chatID, origMessageID, fp) {
-					sent = true
-					break
-				}
-				time.Sleep(2 * time.Second)
-			}
-			if !sent {
-				sendMessage(chatID, "Send failed.", origMessageID)
-			}
-		}
-		os.Remove(fp)
 	}
 	if procMsgID != 0 {
-		deleteMessage(chatID, procMsgID)
+		_ = deleteMessage(chatID, procMsgID)
 	}
+}
+
+func handleText(chatID int64, origMsgID int, text string) {
+	if !strings.HasPrefix(text, "http") {
+		return
+	}
+	_, procMsgID := sendMessage(chatID, "Processing...", origMsgID)
+	if strings.Contains(text, "threads.com") {
+		handleThreads(chatID, origMsgID, text, procMsgID)
+		return
+	}
+	handleYtDlp(chatID, origMsgID, text, procMsgID)
 }
 
 func main() {
 	LoadConfig()
-	os.MkdirAll(Cfg.DownloadDir, 0755)
+	if Cfg.Mode == "" {
+		Cfg.Mode = "preview"
+	}
+	if Cfg.YtDlpPath == "" {
+		Cfg.YtDlpPath = "./yt-dlp"
+	}
+	if Cfg.DownloadDir == "" {
+		Cfg.DownloadDir = "downloads"
+	}
+	if err := os.MkdirAll(Cfg.DownloadDir, 0755); err != nil {
+		fmt.Println("failed to create download dir:", err)
+		return
+	}
 	offset := 0
 	for {
 		resp, err := http.Get(apiBase() + "/getUpdates?timeout=30&offset=" + strconv.Itoa(offset))

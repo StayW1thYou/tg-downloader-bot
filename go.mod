@@ -1,3 +1,5 @@
 module video_download_bot
 
-go 1.19
+go 1.24.0
+
+require golang.org/x/net v0.44.0
