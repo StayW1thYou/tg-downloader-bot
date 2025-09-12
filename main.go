@@ -624,10 +624,7 @@ func handleThreads(chatID int64, origMsgID int, text string, procMsgID int) {
 func handleCobalt(chatID int64, origMsgID int, text string, procMsgID int) {
 	tmpDir, err := os.MkdirTemp(Cfg.DownloadDir, "cobalt-")
 	if err != nil {
-		if procMsgID != 0 {
-			_ = deleteMessage(chatID, procMsgID)
-		}
-		_, _ = sendMessage(chatID, "Internal error.", origMsgID)
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
 		return
 	}
 	defer os.RemoveAll(tmpDir)
@@ -637,11 +634,7 @@ func handleCobalt(chatID int64, origMsgID int, text string, procMsgID int) {
 
 	req, err := http.NewRequest("POST", Cfg.CobaltAPI, bytes.NewReader(b))
 	if err != nil {
-		if procMsgID != 0 {
-			_ = deleteMessage(chatID, procMsgID)
-		}
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		handleYtDlp(chatID, origMsgID, text, 0)
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -651,50 +644,58 @@ func handleCobalt(chatID int64, origMsgID int, text string, procMsgID int) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		if procMsgID != 0 {
-			_ = deleteMessage(chatID, procMsgID)
-		}
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		handleYtDlp(chatID, origMsgID, text, 0)
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
 		return
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
 	var res map[string]interface{}
-	if err := json.Unmarshal(body, &res); err != nil || res["status"] != "tunnel" {
-		if procMsgID != 0 {
-			_ = deleteMessage(chatID, procMsgID)
-		}
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		handleYtDlp(chatID, origMsgID, text, 0)
+	if err := json.Unmarshal(body, &res); err != nil {
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
 		return
 	}
 
-	fileURL, _ := res["url"].(string)
-	filename, _ := res["filename"].(string)
-	if fileURL == "" {
-		if procMsgID != 0 {
-			_ = deleteMessage(chatID, procMsgID)
+	var media []string
+	var docs []string
+
+	if picker, ok := res["picker"].([]interface{}); ok {
+		for _, item := range picker {
+			if m, ok := item.(map[string]interface{}); ok {
+				urlStr, okURL := m["url"].(string)
+				typ, okType := m["type"].(string)
+				if okURL && urlStr != "" {
+					name := fmt.Sprintf("file_%d", time.Now().UnixNano())
+					if fn, ok := m["filename"].(string); ok && fn != "" {
+						name = fn
+					}
+					dest := filepath.Join(tmpDir, name)
+					if err := downloadDirect(urlStr, dest); err == nil {
+						if okType && (typ == "photo" || typ == "video") {
+							media = append(media, dest)
+						} else {
+							docs = append(docs, dest)
+						}
+					}
+				}
+			}
 		}
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		handleYtDlp(chatID, origMsgID, text, 0)
-		return
-	}
-	if filename == "" {
-		filename = fmt.Sprintf("file_%d", time.Now().UnixNano())
-	}
-	dest := filepath.Join(tmpDir, filename)
-	if err := downloadDirect(fileURL, dest); err != nil {
-		if procMsgID != 0 {
-			_ = deleteMessage(chatID, procMsgID)
+	} else if urlStr, ok := res["url"].(string); ok && urlStr != "" {
+		name := fmt.Sprintf("file_%d", time.Now().UnixNano())
+		if fn, ok := res["filename"].(string); ok && fn != "" {
+			name = fn
 		}
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		handleYtDlp(chatID, origMsgID, text, 0)
+		dest := filepath.Join(tmpDir, name)
+		if err := downloadDirect(urlStr, dest); err == nil {
+			media = append(media, dest)
+		}
+	}
+
+	if len(media) == 0 && len(docs) == 0 {
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
 		return
 	}
 
-	media, docs := classifyFiles([]string{dest})
 	if len(media) > 0 {
 		_ = sendMediaGroup(chatID, origMsgID, media)
 	}
@@ -805,14 +806,22 @@ func handleText(chatID int64, origMsgID int, text string) {
 		return
 	}
 	_, procMsgID := sendMessage(chatID, "Processing...", origMsgID)
+	defer func() {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+	}()
+
 	if strings.Contains(text, "threads.com") {
 		handleThreads(chatID, origMsgID, text, procMsgID)
 		return
 	}
-	if strings.Contains(text, "xiaohongshu.com") || strings.Contains(text, "instagram.com") {
+
+	if strings.Contains(text, "instagram.com") || strings.Contains(text, "xiaohongshu.com") || strings.Contains(text, "xhslink.com") {
 		handleCobalt(chatID, origMsgID, text, procMsgID)
 		return
 	}
+
 	handleYtDlp(chatID, origMsgID, text, procMsgID)
 }
 
