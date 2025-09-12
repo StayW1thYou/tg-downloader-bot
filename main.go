@@ -59,7 +59,15 @@ func sendMessage(chatID int64, text string, replyTo int) (bool, int) {
 		fmt.Println("sendMessage marshal error:", err)
 		return false, 0
 	}
-	resp, err := http.Post(apiBase()+"/sendMessage", "application/json", bytes.NewReader(b))
+	req, err := http.NewRequest("POST", apiBase()+"/sendMessage", bytes.NewReader(b))
+	if err != nil {
+		fmt.Println("sendMessage NewRequest error:", err)
+		return false, 0
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Println("sendMessage http error:", err)
 		return false, 0
@@ -99,7 +107,15 @@ func deleteMessage(chatID int64, messageID int) bool {
 		fmt.Println("deleteMessage marshal error:", err)
 		return false
 	}
-	resp, err := http.Post(apiBase()+"/deleteMessage", "application/json", bytes.NewReader(b))
+	req, err := http.NewRequest("POST", apiBase()+"/deleteMessage", bytes.NewReader(b))
+	if err != nil {
+		fmt.Println("deleteMessage NewRequest error:", err)
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Println("deleteMessage http error:", err)
 		return false
@@ -145,7 +161,9 @@ func sendDocumentStream(chatID int64, replyTo int, filePath string) bool {
 		return false
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
 	go func() {
+		defer pw.Close()
 		_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
 		if replyTo != 0 {
 			_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyTo))
@@ -167,7 +185,6 @@ func sendDocumentStream(chatID int64, replyTo int, filePath string) bool {
 			return
 		}
 		_ = mw.Close()
-		_ = pw.Close()
 	}()
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
@@ -206,7 +223,9 @@ func sendMediaGroupChunk(chatID int64, replyTo int, files []string) bool {
 		return false
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
 	go func() {
+		defer pw.Close()
 		_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
 		if replyTo != 0 {
 			_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyTo))
@@ -246,7 +265,6 @@ func sendMediaGroupChunk(chatID int64, replyTo int, files []string) bool {
 			}
 		}
 		_ = mw.Close()
-		_ = pw.Close()
 	}()
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
@@ -386,6 +404,7 @@ func threadsDownloader(targetURL string) ([]string, error) {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Referer", "https://threadsv.com/")
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	req.Header.Set("Cookie", "PHPSESSID=l7cec5kqiqlt2mce3q03in0jo9")
@@ -603,10 +622,6 @@ func handleThreads(chatID int64, origMsgID int, text string, procMsgID int) {
 }
 
 func handleCobalt(chatID int64, origMsgID int, text string, procMsgID int) {
-	if Cfg.CobaltAPI == "" {
-		handleYtDlp(chatID, origMsgID, text, procMsgID)
-		return
-	}
 	tmpDir, err := os.MkdirTemp(Cfg.DownloadDir, "cobalt-")
 	if err != nil {
 		if procMsgID != 0 {
@@ -616,99 +631,103 @@ func handleCobalt(chatID int64, origMsgID int, text string, procMsgID int) {
 		return
 	}
 	defer os.RemoveAll(tmpDir)
+
 	payload := map[string]string{"url": text}
-	body, err := json.Marshal(payload)
+	b, _ := json.Marshal(payload)
+
+	req, err := http.NewRequest("POST", Cfg.CobaltAPI, bytes.NewReader(b))
 	if err != nil {
-		_ = deleteMessage(chatID, procMsgID)
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
 		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		handleYtDlp(chatID, origMsgID, text, 0)
 		return
 	}
-	resp, err := http.Post(Cfg.CobaltAPI, "application/json", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
-		_ = deleteMessage(chatID, procMsgID)
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
 		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		handleYtDlp(chatID, origMsgID, text, 0)
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = deleteMessage(chatID, procMsgID)
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		return
-	}
-	var res struct {
-		Status string   `json:"status"`
-		Urls   []string `json:"urls"`
-	}
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		_ = deleteMessage(chatID, procMsgID)
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		return
-	}
-	if err := json.Unmarshal(b, &res); err != nil {
-		_ = deleteMessage(chatID, procMsgID)
-		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
-		return
-	}
-	if len(res.Urls) == 0 {
-		_ = deleteMessage(chatID, procMsgID)
-		handleYtDlp(chatID, origMsgID, text, procMsgID)
-		return
-	}
-	var downloaded []string
-	for _, l := range res.Urls {
-		fp, err := downloadFileToTemp(l, tmpDir)
-		if err != nil {
-			fmt.Println("downloadFileToTemp error:", err)
-			continue
+	body, _ := io.ReadAll(resp.Body)
+
+	var res map[string]interface{}
+	if err := json.Unmarshal(body, &res); err != nil || res["status"] != "tunnel" {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
 		}
-		downloaded = append(downloaded, fp)
-	}
-	if len(downloaded) == 0 {
-		_ = deleteMessage(chatID, procMsgID)
-		_, _ = sendMessage(chatID, "No downloadable files.", origMsgID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		handleYtDlp(chatID, origMsgID, text, 0)
 		return
 	}
-	media, docs := classifyFiles(downloaded)
+
+	fileURL, _ := res["url"].(string)
+	filename, _ := res["filename"].(string)
+	if fileURL == "" {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		handleYtDlp(chatID, origMsgID, text, 0)
+		return
+	}
+	if filename == "" {
+		filename = fmt.Sprintf("file_%d", time.Now().UnixNano())
+	}
+	dest := filepath.Join(tmpDir, filename)
+	if err := downloadDirect(fileURL, dest); err != nil {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		handleYtDlp(chatID, origMsgID, text, 0)
+		return
+	}
+
+	media, docs := classifyFiles([]string{dest})
 	if len(media) > 0 {
 		_ = sendMediaGroup(chatID, origMsgID, media)
 	}
 	if len(docs) > 0 {
-		zipPath := filepath.Join(tmpDir, "docs.zip")
-		zp, err := createZip(zipPath, docs)
-		if err != nil {
-			for _, d := range docs {
-				for i := 0; i < 3; i++ {
-					if sendDocumentStream(chatID, origMsgID, d) {
-						break
-					}
-					time.Sleep(2 * time.Second)
-				}
-			}
-		} else {
-			info, err := os.Stat(zp)
-			if err == nil && info.Size() <= MaxUploadBytes {
-				for i := 0; i < 3; i++ {
-					if sendDocumentStream(chatID, origMsgID, zp) {
-						break
-					}
-					time.Sleep(2 * time.Second)
-				}
-			} else {
-				for _, d := range docs {
-					for i := 0; i < 3; i++ {
-						if sendDocumentStream(chatID, origMsgID, d) {
-							break
-						}
-						time.Sleep(2 * time.Second)
-					}
-				}
-			}
+		for _, d := range docs {
+			sendDocumentStream(chatID, origMsgID, d)
 		}
 	}
+
 	if procMsgID != 0 {
 		_ = deleteMessage(chatID, procMsgID)
 	}
+}
+
+func downloadDirect(fileURL, dest string) error {
+	req, _ := http.NewRequest("GET", fileURL, nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("bad status %s", resp.Status)
+	}
+	out, err := os.Create(dest)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, resp.Body)
+	return err
 }
 
 func handleYtDlp(chatID int64, origMsgID int, text string, procMsgID int) {
