@@ -146,27 +146,28 @@ func sendDocumentStream(chatID int64, replyTo int, filePath string) bool {
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	go func() {
-		defer pw.Close()
 		_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
 		if replyTo != 0 {
 			_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyTo))
 		}
 		part, err := mw.CreateFormFile("document", filepath.Base(filePath))
 		if err != nil {
-			pw.CloseWithError(err)
+			_ = pw.CloseWithError(err)
 			return
 		}
 		f, err := os.Open(filePath)
 		if err != nil {
-			pw.CloseWithError(err)
+			_ = pw.CloseWithError(err)
 			return
 		}
-		defer f.Close()
-		if _, err := io.Copy(part, f); err != nil {
-			pw.CloseWithError(err)
+		_, err = io.Copy(part, f)
+		_ = f.Close()
+		if err != nil {
+			_ = pw.CloseWithError(err)
 			return
 		}
 		_ = mw.Close()
+		_ = pw.Close()
 	}()
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
@@ -206,17 +207,16 @@ func sendMediaGroupChunk(chatID int64, replyTo int, files []string) bool {
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	go func() {
-		defer pw.Close()
 		_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
 		if replyTo != 0 {
 			_ = mw.WriteField("reply_to_message_id", strconv.Itoa(replyTo))
 		}
 		media := make([]map[string]string, 0, len(files))
-		for i, fp := range files {
+		for i := range files {
 			field := fmt.Sprintf("file%d", i)
-			ext := strings.ToLower(filepath.Ext(fp))
+			ext := strings.ToLower(filepath.Ext(files[i]))
 			mediaType := "photo"
-			if ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" {
+			if ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi" {
 				mediaType = "video"
 			}
 			media = append(media, map[string]string{
@@ -226,26 +226,27 @@ func sendMediaGroupChunk(chatID int64, replyTo int, files []string) bool {
 		}
 		mediaJSON, _ := json.Marshal(media)
 		_ = mw.WriteField("media", string(mediaJSON))
-		for i, fp := range files {
+		for i := range files {
 			field := fmt.Sprintf("file%d", i)
-			part, err := mw.CreateFormFile(field, filepath.Base(fp))
+			part, err := mw.CreateFormFile(field, filepath.Base(files[i]))
 			if err != nil {
-				pw.CloseWithError(err)
+				_ = pw.CloseWithError(err)
 				return
 			}
-			f, err := os.Open(fp)
+			f, err := os.Open(files[i])
 			if err != nil {
-				pw.CloseWithError(err)
+				_ = pw.CloseWithError(err)
 				return
 			}
-			if _, err := io.Copy(part, f); err != nil {
-				_ = f.Close()
-				pw.CloseWithError(err)
-				return
-			}
+			_, err = io.Copy(part, f)
 			_ = f.Close()
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
 		}
 		_ = mw.Close()
+		_ = pw.Close()
 	}()
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
@@ -276,9 +277,9 @@ func sendMediaGroup(chatID int64, replyTo int, files []string) bool {
 	if len(files) == 0 {
 		return true
 	}
-	max := 10
-	for i := 0; i < len(files); i += max {
-		end := i + max
+	limit := 10
+	for i := 0; i < len(files); i += limit {
+		end := i + limit
 		if end > len(files) {
 			end = len(files)
 		}
@@ -322,12 +323,12 @@ func createZip(dest string, files []string) (string, error) {
 			_ = zw.Close()
 			return "", err
 		}
-		if _, err := io.Copy(w, f); err != nil {
-			_ = f.Close()
+		_, err = io.Copy(w, f)
+		_ = f.Close()
+		if err != nil {
 			_ = zw.Close()
 			return "", err
 		}
-		_ = f.Close()
 	}
 	if err := zw.Close(); err != nil {
 		return "", err
@@ -479,13 +480,14 @@ func downloadFileToTemp(downloadURL, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
 	if n > 0 {
 		if _, err := out.Write(buf[:n]); err != nil {
+			_ = out.Close()
 			return "", err
 		}
 	}
 	_, err = io.Copy(out, resp.Body)
+	_ = out.Close()
 	if err != nil {
 		return "", err
 	}
@@ -551,12 +553,120 @@ func handleThreads(chatID int64, origMsgID int, text string, procMsgID int) {
 		}
 		downloaded = append(downloaded, fp)
 	}
-
 	if len(downloaded) == 0 {
 		if procMsgID != 0 {
 			_ = deleteMessage(chatID, procMsgID)
 		}
 		_, _ = sendMessage(chatID, "No downloadable files found.", origMsgID)
+		return
+	}
+	media, docs := classifyFiles(downloaded)
+	if len(media) > 0 {
+		_ = sendMediaGroup(chatID, origMsgID, media)
+	}
+	if len(docs) > 0 {
+		zipPath := filepath.Join(tmpDir, "docs.zip")
+		zp, err := createZip(zipPath, docs)
+		if err != nil {
+			for _, d := range docs {
+				for i := 0; i < 3; i++ {
+					if sendDocumentStream(chatID, origMsgID, d) {
+						break
+					}
+					time.Sleep(2 * time.Second)
+				}
+			}
+		} else {
+			info, err := os.Stat(zp)
+			if err == nil && info.Size() <= MaxUploadBytes {
+				for i := 0; i < 3; i++ {
+					if sendDocumentStream(chatID, origMsgID, zp) {
+						break
+					}
+					time.Sleep(2 * time.Second)
+				}
+			} else {
+				for _, d := range docs {
+					for i := 0; i < 3; i++ {
+						if sendDocumentStream(chatID, origMsgID, d) {
+							break
+						}
+						time.Sleep(2 * time.Second)
+					}
+				}
+			}
+		}
+	}
+	if procMsgID != 0 {
+		_ = deleteMessage(chatID, procMsgID)
+	}
+}
+
+func handleCobalt(chatID int64, origMsgID int, text string, procMsgID int) {
+	if Cfg.CobaltAPI == "" {
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
+		return
+	}
+	tmpDir, err := os.MkdirTemp(Cfg.DownloadDir, "cobalt-")
+	if err != nil {
+		if procMsgID != 0 {
+			_ = deleteMessage(chatID, procMsgID)
+		}
+		_, _ = sendMessage(chatID, "Internal error.", origMsgID)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	payload := map[string]string{"url": text}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		_ = deleteMessage(chatID, procMsgID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		return
+	}
+	resp, err := http.Post(Cfg.CobaltAPI, "application/json", bytes.NewReader(body))
+	if err != nil {
+		_ = deleteMessage(chatID, procMsgID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = deleteMessage(chatID, procMsgID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		return
+	}
+	var res struct {
+		Status string   `json:"status"`
+		Urls   []string `json:"urls"`
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		_ = deleteMessage(chatID, procMsgID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		return
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		_ = deleteMessage(chatID, procMsgID)
+		_, _ = sendMessage(chatID, "Download failed.", origMsgID)
+		return
+	}
+	if len(res.Urls) == 0 {
+		_ = deleteMessage(chatID, procMsgID)
+		handleYtDlp(chatID, origMsgID, text, procMsgID)
+		return
+	}
+	var downloaded []string
+	for _, l := range res.Urls {
+		fp, err := downloadFileToTemp(l, tmpDir)
+		if err != nil {
+			fmt.Println("downloadFileToTemp error:", err)
+			continue
+		}
+		downloaded = append(downloaded, fp)
+	}
+	if len(downloaded) == 0 {
+		_ = deleteMessage(chatID, procMsgID)
+		_, _ = sendMessage(chatID, "No downloadable files.", origMsgID)
 		return
 	}
 	media, docs := classifyFiles(downloaded)
@@ -680,24 +790,16 @@ func handleText(chatID int64, origMsgID int, text string) {
 		handleThreads(chatID, origMsgID, text, procMsgID)
 		return
 	}
+	if strings.Contains(text, "xiaohongshu.com") || strings.Contains(text, "instagram.com") {
+		handleCobalt(chatID, origMsgID, text, procMsgID)
+		return
+	}
 	handleYtDlp(chatID, origMsgID, text, procMsgID)
 }
 
 func main() {
 	LoadConfig()
-	if Cfg.Mode == "" {
-		Cfg.Mode = "preview"
-	}
-	if Cfg.YtDlpPath == "" {
-		Cfg.YtDlpPath = "./yt-dlp"
-	}
-	if Cfg.DownloadDir == "" {
-		Cfg.DownloadDir = "downloads"
-	}
-	if err := os.MkdirAll(Cfg.DownloadDir, 0755); err != nil {
-		fmt.Println("failed to create download dir:", err)
-		return
-	}
+	_ = os.MkdirAll(Cfg.DownloadDir, 0755)
 	offset := 0
 	for {
 		resp, err := http.Get(apiBase() + "/getUpdates?timeout=30&offset=" + strconv.Itoa(offset))
@@ -706,7 +808,7 @@ func main() {
 			continue
 		}
 		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil {
 			time.Sleep(2 * time.Second)
 			continue

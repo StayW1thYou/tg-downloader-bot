@@ -10,37 +10,22 @@ type Config struct {
 	DownloadDir string `json:"download_dir"`
 	YtDlpPath   string `json:"yt_dlp_path"`
 	Mode        string `json:"mode"`
+	CobaltAPI   string `json:"cobalt_api"`
 }
 
-var Cfg = Config{
-	Token:       "1234567890:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-	DownloadDir: "downloads",
-	YtDlpPath:   "./yt-dlp",
-	Mode:        "preview",
-}
+var Cfg Config
 
 func LoadConfig() {
-	b, err := os.ReadFile("bot.json")
+	Cfg.Token = os.Getenv("BOT_TOKEN")
+	Cfg.DownloadDir = "downloads"
+	Cfg.YtDlpPath = "./yt-dlp"
+	Cfg.Mode = "preview"
+	Cfg.CobaltAPI = ""
+
+	f, err := os.Open("bot.json")
 	if err != nil {
 		return
 	}
-	var c Config
-	if err := json.Unmarshal(b, &c); err != nil {
-		return
-	}
-	if c.Token != "" {
-		Cfg.Token = c.Token
-	}
-	if c.DownloadDir != "" {
-		Cfg.DownloadDir = c.DownloadDir
-	}
-	if c.YtDlpPath != "" {
-		Cfg.YtDlpPath = c.YtDlpPath
-	}
-	if c.Mode != "" {
-		switch c.Mode {
-		case "preview", "file", "both":
-			Cfg.Mode = c.Mode
-		}
-	}
+	defer f.Close()
+	_ = json.NewDecoder(f).Decode(&Cfg)
 }
